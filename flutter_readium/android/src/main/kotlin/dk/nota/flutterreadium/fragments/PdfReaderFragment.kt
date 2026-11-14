@@ -147,6 +147,7 @@ class PdfReaderFragment : Fragment() {
     private var selectionStartedUnderFinger = false
     private var injectingTouch = false
     private var keepingPageInView = false
+    private var wasZoomedIn = false
     private var lastTapAt = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
@@ -473,7 +474,9 @@ class PdfReaderFragment : Fragment() {
         val page = pageLocations.get(currentPage - 1) ?: return
         if (fitPageZoom <= 0f) return
         if (zoom <= fitPageZoom * ZOOMED_IN_FACTOR) {
-            if (!fingerDown && abs(page.top - view.paddingTop) > BAND_STEP_PX) {
+            // Only once per zoom-out: repeating it on every viewport change makes the selection handles flicker.
+            if (wasZoomedIn && !fingerDown) {
+                wasZoomedIn = false
                 keepingPageInView = true
                 try {
                     view.scrollToPage(currentPage - 1)
@@ -483,6 +486,7 @@ class PdfReaderFragment : Fragment() {
             }
             return
         }
+        wasZoomedIn = true
         if (page.height() <= view.height) return
         val shift =
             when {
