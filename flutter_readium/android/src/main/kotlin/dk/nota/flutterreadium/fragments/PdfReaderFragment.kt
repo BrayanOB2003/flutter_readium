@@ -24,6 +24,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.fragment.app.Fragment
@@ -76,6 +77,7 @@ import kotlin.math.roundToInt
 private const val TAG = "PdfReaderFragment"
 private const val SELECTION_SETTLE_MS = 250L
 private const val SELECTION_MENU_DELAY_MS = 350L
+private const val ZOOM_SETTLE_MS = 200L
 private const val DECORATION_HIT_PADDING = 2f
 private const val OPAQUE_HIGHLIGHT_ALPHA = 0x66
 private const val HANDLE_TOUCH_INSET_PX = 2f
@@ -83,7 +85,6 @@ private const val ZOOM_EPSILON = 0.01f
 private const val ZOOMED_IN_FACTOR = 1.05f
 private const val PAGE_SWIPE_MIN_DP = 48f
 private const val PAGE_SWIPE_MIN_FRACTION = 0.12f
-private const val BAND_STEP_PX = 2
 private const val PAGE_TURN_MS = 200L
 private const val PAGE_SETTLE_MS = 220L
 private const val HANDLE_RADIUS_DP = 9f
@@ -147,7 +148,6 @@ class PdfReaderFragment : Fragment() {
     private var selectionStartedUnderFinger = false
     private var injectingTouch = false
     private var keepingPageInView = false
-    private var wasZoomedIn = false
     private var lastTapAt = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
@@ -218,6 +218,8 @@ class PdfReaderFragment : Fragment() {
     ): View {
         val view = PdfView(requireContext())
         hideFastScroller(view)
+        // The padding that centres the page follows the zoom one frame late; clipping to it cuts the page meanwhile.
+        view.clipToPadding = false
         view.layoutParams =
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         catchRenderFailures(view)
@@ -295,6 +297,18 @@ class PdfReaderFragment : Fragment() {
         PluginLog.d(TAG, "::onViewCreated - $instance")
 
         pdf.addOnViewportChangedListener(viewportListener)
+        pdf.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(attached: View) {
+                    attached.viewTreeObserver.addOnPreDrawListener(frameGuard)
+                }
+
+                override fun onViewDetachedFromWindow(detached: View) {
+                    detached.viewTreeObserver.removeOnPreDrawListener(frameGuard)
+                }
+            },
+        )
+        if (pdf.isAttachedToWindow) pdf.viewTreeObserver.addOnPreDrawListener(frameGuard)
         pdf.addOnSelectionChangedListener(selectionListener)
         pdf.addSelectionMenuItemPreparer(menuPreparer)
         pdf.setLinkClickListener(linkListener)
@@ -466,55 +480,78 @@ class PdfReaderFragment : Fragment() {
      * In book mode the page is centred with padding that shrinks as the page grows, so it is zero
      * once the page fills the view and zooming in never shows an edge or makes the page jump.
      */
+    private fun bandFor(
+        view: PdfView,
+        zoom: Float,
+    ): Int {
+        val fits = preferences?.let { it.isPaginated && it.fitsPage } == true
+        return if (fits && fitPageZoom > 0f) ((view.height - pageHeightPt * zoom) / 2f).toInt().coerceAtLeast(0) else 0
+    }
+
     private fun applyBand(
         view: PdfView,
         zoom: Float,
     ) {
-        val fits = preferences?.let { it.isPaginated && it.fitsPage } == true
-        val band = if (fits && fitPageZoom > 0f) ((view.height - pageHeightPt * zoom) / 2f).toInt().coerceAtLeast(0) else 0
-        if (abs(view.paddingTop - band) < BAND_STEP_PX) return
-        view.setPadding(0, band, 0, band)
+        val band = bandFor(view, zoom)
+        if (view.paddingTop != band) view.setPadding(0, band, 0, band)
     }
 
     /**
-     * Pages are a view's height apart in book mode, so a zoomed page could be scrolled into the gap.
-     * The page is held inside the view while zoomed, and snapped back as soon as the zoom returns to the fit.
+     * PdfView reports the viewport after drawing, so fixing the page from that callback shows one wrong
+     * frame. This runs before every frame instead: the padding follows the zoom and the page is held
+     * where the padding centres it, or inside the view when it is larger. Returning false drops a
+     * frame that needs a new layout.
      */
-    private fun keepPageInView(
-        view: PdfView,
-        pageLocations: SparseArray<RectF>,
-        zoom: Float,
-    ) {
-        if (keepingPageInView || modeAnchor > 0 || currentPage < 1 || preferences?.let { it.isPaginated && it.fitsPage } != true) return
-        val page = pageLocations.get(currentPage - 1) ?: return
-        if (fitPageZoom <= 0f) return
-        if (zoom <= fitPageZoom * ZOOMED_IN_FACTOR) {
-            // Only once per zoom-out: repeating it on every viewport change makes the selection handles flicker.
-            if (wasZoomedIn && !fingerDown) {
-                wasZoomedIn = false
-                keepingPageInView = true
-                try {
-                    view.scrollToPage(currentPage - 1)
-                } finally {
-                    keepingPageInView = false
-                }
-            }
-            return
+    private fun guardFrame(): Boolean {
+        val view = pdfView ?: return true
+        if (keepingPageInView || modeAnchor > 0 || currentPage < 1 || fitPageZoom <= 0f) return true
+        if (preferences?.let { it.isPaginated && it.fitsPage } != true) return true
+        val zoom = view.zoom
+        val band = bandFor(view, zoom)
+        if (view.paddingTop != band) {
+            view.setPadding(0, band, 0, band)
+            return false
         }
-        wasZoomedIn = true
-        if (page.height() <= view.height) return
+        val top = view.pdfToViewPoint(PdfPoint(currentPage - 1, 0f, 0f))?.y ?: return true
+        val height = pageHeightPt * zoom
+        val viewport = (view.height - 2 * band).toFloat()
         val shift =
             when {
-                page.top > 0f -> page.top
-                page.bottom < view.height -> page.bottom - view.height
-                else -> return
+                // PdfView's pinch focus ignores the padding, so a page that fits is put back where the padding centres it.
+                height <= viewport + 2f -> top - band
+                top > band -> top - band
+                top + height < band + viewport -> top + height - (band + viewport)
+                else -> 0f
             }
+        if (abs(shift) < 1f) return true
         keepingPageInView = true
         try {
             view.scrollBy(0, shift.roundToInt())
         } finally {
             keepingPageInView = false
         }
+        return true
+    }
+
+    private val frameGuard = ViewTreeObserver.OnPreDrawListener { guardFrame() }
+
+    /**
+     * A pinch that ends close to the fitted zoom leaves the page a few pixels off, and nothing
+     * moves the viewport afterwards. Once the fingers are up it is brought back to the fit.
+     */
+    private val settleZoom =
+        Runnable {
+            val view = pdfView ?: return@Runnable
+            if (fingerDown || fitPageZoom <= 0f || currentPage < 1 || view.zoom > fitPageZoom * ZOOMED_IN_FACTOR) return@Runnable
+            if (preferences?.let { it.isPaginated && it.fitsPage } != true) return@Runnable
+            if (abs(view.zoom - fitPageZoom) > ZOOM_EPSILON) view.zoom = fitPageZoom
+            applyBand(view, fitPageZoom)
+            view.scrollToPage(currentPage - 1)
+        }
+
+    private fun scheduleZoomSettle() {
+        handler.removeCallbacks(settleZoom)
+        handler.postDelayed(settleZoom, ZOOM_SETTLE_MS)
     }
 
     private fun isZoomedIn(view: PdfView): Boolean = fitPageZoom > 0f && view.zoom > fitPageZoom * ZOOMED_IN_FACTOR
@@ -534,7 +571,6 @@ class PdfReaderFragment : Fragment() {
                 val view = pdfView ?: return
                 publishPage(mostVisiblePage(view, firstVisiblePage, pageLocations) + 1)
                 applyBand(view, zoomLevel)
-                keepPageInView(view, pageLocations, zoomLevel)
                 handlesView?.invalidate()
             }
         }
@@ -847,6 +883,7 @@ class PdfReaderFragment : Fragment() {
 
                 MotionEvent.ACTION_UP -> {
                     fingerDown = false
+                    scheduleZoomSettle()
                     selectionStartedUnderFinger = false
                     if (bridgedThisGesture) endBridgedGesture(pdf)
                     scheduleSelectionMenu()
@@ -871,6 +908,7 @@ class PdfReaderFragment : Fragment() {
 
                 MotionEvent.ACTION_CANCEL -> {
                     fingerDown = false
+                    scheduleZoomSettle()
                     selectionStartedUnderFinger = false
                     if (bridgedThisGesture) endBridgedGesture(pdf)
                     scheduleSelectionMenu()
