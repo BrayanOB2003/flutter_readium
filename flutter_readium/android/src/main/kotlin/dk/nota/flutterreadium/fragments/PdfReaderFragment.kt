@@ -217,8 +217,7 @@ class PdfReaderFragment : Fragment() {
         savedInstanceState: Bundle?,
     ): View {
         val view = PdfView(requireContext())
-        // The page counter that follows the scroll thumb gets in the way of the text.
-        view.fastScrollVisibility = PdfView.FastScrollVisibility.ALWAYS_HIDE
+        hideFastScroller(view)
         view.layoutParams =
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         catchRenderFailures(view)
@@ -236,6 +235,22 @@ class PdfReaderFragment : Fragment() {
         host.addView(right)
         host.addView(handles, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         return host
+    }
+
+    /**
+     * The scroll thumb and its page counter get in the way of the text. PdfView can switch the
+     * visibility back on by itself (for example with an accessibility service running), so its
+     * internal draw flag is turned off too. consumer-rules.pro keeps the accessors through R8.
+     */
+    private fun hideFastScroller(view: PdfView) {
+        view.fastScrollVisibility = PdfView.FastScrollVisibility.ALWAYS_HIDE
+        try {
+            PdfView::class.java
+                .getMethod("setEnableDefaultFastScrollerRendering\$pdf_viewer", Boolean::class.javaPrimitiveType)
+                .invoke(view, false)
+        } catch (error: Exception) {
+            PluginLog.w(TAG, "::hideFastScroller - $instance - not hidden: $error")
+        }
     }
 
     private fun neighbourView(context: Context): ImageView =

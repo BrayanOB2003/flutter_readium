@@ -10,9 +10,10 @@
     boolean isSelecting;
 }
 
-# PdfReaderFragment swaps PdfView's internal render scope by name to add an
-# exception handler (androidx.pdf 1.0.0-beta01 has none).
+# PdfReaderFragment reaches into PdfView by name: it swaps the render scope to add an
+# exception handler (androidx.pdf 1.0.0-beta01 has none) and turns off the scroll counter.
 -keepclassmembers class androidx.pdf.view.PdfView {
     kotlinx.coroutines.CoroutineScope getBackgroundScope$pdf_viewer();
     void setBackgroundScope$pdf_viewer(kotlinx.coroutines.CoroutineScope);
+    void setEnableDefaultFastScrollerRendering$pdf_viewer(boolean);
 }
