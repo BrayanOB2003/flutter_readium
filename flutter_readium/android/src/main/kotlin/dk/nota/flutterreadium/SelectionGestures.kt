@@ -439,10 +439,13 @@ internal const val SELECTION_GESTURES_JS =
           cachedChars = null;
           var anchorNode = which === 'end' ? customRange.startContainer : customRange.endContainer;
           var anchorOffset = which === 'end' ? customRange.startOffset : customRange.endOffset;
+          var grab = grabOffset(which, event.changedTouches[0]);
           drag = {
             which: which,
             anchorNode: anchorNode,
             anchorOffset: anchorOffset,
+            grabX: grab.x,
+            grabY: grab.y,
           };
           handlesReceiveTouches(false);
           hideHandles();
@@ -458,8 +461,12 @@ internal const val SELECTION_GESTURES_JS =
           event.preventDefault();
           event.stopPropagation();
           var touch = event.changedTouches[0];
-          queueEndpoint(which, touch.clientX, touch.clientY);
-          trackMagnifier(touch.clientX, touch.clientY);
+          // The handle hangs below its line, so the finger is on the next line.
+          // Move the caret by how far the finger moved from where it grabbed.
+          var x = touch.clientX - drag.grabX;
+          var y = touch.clientY - drag.grabY;
+          queueEndpoint(which, x, y);
+          trackMagnifier(x, y);
         }, { passive: false });
         function endDrag() {
           if (!drag || drag.which !== which) return;
@@ -475,6 +482,18 @@ internal const val SELECTION_GESTURES_JS =
         el.addEventListener('touchend', endDrag);
         el.addEventListener('touchcancel', endDrag);
         return el;
+      }
+
+      // Where the finger sits relative to the caret it is dragging. The handle
+      // is drawn under the line, so the finger starts there, not on the text.
+      // Without this offset the first move jumps the caret to the line below.
+      function grabOffset(which, touch) {
+        var rects = customRange ? visibleRects(customRange) : [];
+        if (!rects.length) return { x: 0, y: 0 };
+        var rect = which === 'end' ? rects[rects.length - 1] : rects[0];
+        var caretX = which === 'end' ? rect.right : rect.left;
+        var caretY = (rect.top + rect.bottom) / 2;
+        return { x: touch.clientX - caretX, y: touch.clientY - caretY };
       }
 
       function ensureLayer() {
